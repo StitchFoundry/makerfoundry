@@ -395,3 +395,9 @@ blockquote.quoted { margin: 0 0 1rem; padding: .5rem .8rem; border-left: 3px sol
     .filters summary::-webkit-details-marker { display: none; }
   }
 }
+.sell, .how, .faq { margin: 1.5rem 0; }
+.steps { padding-left: 1.4rem; display: grid; gap: .5rem; }
+.faq details { border: 1px solid var(--line); border-radius: .5rem; background: var(--card); padding: .6rem 1rem; margin: 0 0 .5rem; }
+.faq summary { cursor: pointer; font-weight: 600; }
+.faq summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.faq p { margin: .5rem 0 0; color: var(--muted); }

@@ -635,6 +635,7 @@ async fn home(State(state): State<AppState>, headers: HeaderMap) -> Html<String>
     };
     // 3D models open with MakerFoundry 3D (MF-35, `MF_3D`); until then the card says they're coming.
     let three_d_soon = if state.three_d { "" } else { " 3D models open soon." };
+    let sell = if signed_in { "/designs/new" } else { "/signup" };
     let home_url = format!("{}/", state.public_url);
     let card_url = format!("{}/static/share.png", state.public_url);
     let preview = pages::Preview {
@@ -677,6 +678,26 @@ async fn home(State(state): State<AppState>, headers: HeaderMap) -> Html<String>
     <p>Share a design for free, or sell it: you keep 90% of the price less the card fee, paid
     monthly, and your designs stay yours.</p>
   </article>
+</section>
+<section class="design sell">
+  <h2>Sell your designs: you keep 90%</h2>
+  <p class="lead">Share a design for free, or set a price. You keep 90% of the price less the card
+  fee, paid monthly, and your designs stay yours.</p>
+  <p class="actions"><a class="button secondary" href="{sell}">Upload your designs</a></p>
+</section>
+<section class="design how">
+  <h2>How it works</h2>
+  <ol class="steps">
+    <li><strong>Find a design.</strong> Browse by embroidery, laser or 3D print, and see a preview first.</li>
+    <li><strong>Get it.</strong> Download it free, or buy it from the maker who made it.</li>
+    <li><strong>Make it.</strong> Run it on your machine, then share a photo of what you made.</li>
+  </ol>
+</section>
+<section class="design faq">
+  <h2>Questions</h2>
+  <details><summary>Who is MakerFoundry for?</summary><p>Makers who stitch, cut or print, and want designs made by other makers. Makers who design can share or sell their own here.</p></details>
+  <details><summary>Does it cost anything to browse?</summary><p>No. Free designs download free; paid designs show their price before you buy.</p></details>
+  <details><summary>Whose designs are they?</summary><p>The makers'. Designs stay theirs, under the licence they choose for each listing.</p></details>
 </section>"#
         ),
         signed_in,
