@@ -1729,6 +1729,8 @@ struct StripeFake {
     listed_refunds: Vec<Value>,
     /// When set, making a Checkout Session waits for a permit (a checkout part-way through).
     checkout_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// Whether making a Checkout Session fails (Stripe having a bad moment).
+    checkouts_fail: bool,
 }
 
 type StripeShared = Arc<Mutex<StripeFake>>;
@@ -1790,10 +1792,16 @@ async fn fake_stripe() -> (makerfoundry::stripe::Stripe, StripeShared) {
                     gate.acquire().await.unwrap().forget();
                 }
                 let mut st = s.lock().unwrap();
+                if st.checkouts_fail {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {"message": "try again"}})));
+                }
                 let id = format!("cs_test_{}", st.sessions.len() + 1);
                 st.sessions.insert(id.clone(), (f.clone(), false));
                 st.posts.push(("/v1/checkout/sessions".into(), f));
-                Json(json!({"id": id, "url": format!("https://checkout.stripe.com/c/pay/{id}"), "payment_status": "unpaid"}))
+                (
+                    StatusCode::OK,
+                    Json(json!({"id": id, "url": format!("https://checkout.stripe.com/c/pay/{id}"), "payment_status": "unpaid"})),
+                )
             }),
         )
         .route(
@@ -6356,6 +6364,89 @@ async fn upload_model(s: &Site, cookie: &str, files: &[(&str, Vec<u8>)], images:
     let mut parts: Vec<(&str, &str, Vec<u8>)> = files.iter().map(|(n, b)| ("files", *n, b.clone())).collect();
     parts.extend(images.iter().map(|b| ("images", "photo.jpg", b.clone())));
     s.send(multipart("/3d/new", &parts, cookie)).await
+}
+
+/// A model's ZIP made while its maker removes one of its files isn't kept: the next download
+/// makes it again, without the removed file (a kept one would serve it until the files change
+/// again).
+#[tokio::test]
+async fn a_zip_made_while_a_file_is_removed_is_not_kept() {
+    use axum::extract::{Path, RawQuery};
+    let Some(s) = site_3d(Vec::new(), true).await else {
+        return;
+    };
+    let cookie = s.join("maker%40example.com").await;
+    let r = upload_model(
+        &s,
+        &cookie,
+        &[
+            ("cube.stl", stl_cube(10.0)),
+            ("cube.step", STEP_FILE.as_bytes().to_vec()),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let id = design_id(r.location());
+    // a storage that serves what the site stored, and removes the STEP file from the model while
+    // the first of the model's files is being fetched for its ZIP (as the maker's Remove would)
+    let pool = s.pool.clone();
+    let stored = s.stored.clone();
+    let app = Router::new()
+        .route(
+            "/files/{*key}",
+            axum::routing::get(move |Path(key): Path<String>, RawQuery(_): RawQuery| {
+                let (pool, stored) = (pool.clone(), stored.clone());
+                async move {
+                    sqlx::query("DELETE FROM mf_model_files WHERE design_id = $1 AND file_name = 'cube.step'")
+                        .bind(id)
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                    match stored.lock().unwrap().get(&key) {
+                        Some((_, b)) => b.clone().into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            })
+            .put(
+                |State(s): State<Stored>, Path(key): Path<String>, body: axum::body::Bytes| async move {
+                    s.lock().unwrap().insert(key, ("application/zip".into(), body.to_vec()));
+                    StatusCode::OK
+                },
+            )
+            .delete(|State(s): State<Stored>, Path(key): Path<String>| async move {
+                s.lock().unwrap().remove(&key);
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .with_state(s.stored.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let racing = makerfoundry::storage::Storage::new(&format!("http://{addr}"), "files", "key", "secret").unwrap();
+    let d = makerfoundry::designs::design(&s.pool, id).await.unwrap().unwrap();
+    let made = makerfoundry::model3d::upload::zip_for(&racing, &s.pool, id, &d).await;
+    let kept: Option<String> = sqlx::query_scalar("SELECT zip_key FROM mf_designs WHERE id = $1")
+        .bind(id)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert!(made.is_err(), "the ZIP was made from files that changed");
+    assert_eq!(kept, None, "a stale ZIP isn't kept");
+    // the next download makes it from the files as they are now
+    let d = makerfoundry::designs::design(&s.pool, id).await.unwrap().unwrap();
+    let key = makerfoundry::model3d::upload::zip_for(s.storage.as_ref().unwrap(), &s.pool, id, &d)
+        .await
+        .unwrap();
+    let zip = s.stored.lock().unwrap().get(&key).unwrap().1.clone();
+    let names: Vec<String> = makerfoundry::model3d::zip::Archive::open(&zip)
+        .unwrap()
+        .entries()
+        .iter()
+        .map(|e| e.name.clone())
+        .collect();
+    assert_eq!(names, ["cube.stl"]);
 }
 
 #[tokio::test]
@@ -13584,6 +13675,31 @@ async fn deleting_your_data_closes_checkouts_for_your_designs() {
     let r = s.post("/account/data/delete", "confirm=delete", Some(&seller)).await;
     assert!(r.body.contains("Your MakerFoundry data is deleted"), "{}", r.body);
     assert_eq!(st.lock().unwrap().expired, ["cs_test_1"]);
+    assert_eq!(
+        s.scalar(&format!("SELECT count(*) FROM mf_designs WHERE id = {id}"))
+            .await,
+        0
+    );
+}
+
+/// A Buy that Stripe couldn't make a checkout for leaves no order waiting, so it doesn't stop the
+/// maker's data deletion (it used to, for a day, until the order expired).
+#[tokio::test]
+async fn a_checkout_stripe_couldnt_make_doesnt_stop_a_data_deletion() {
+    let Some((s, st, seller, id)) = selling_site(Vec::new()).await else {
+        return;
+    };
+    let bea = s.sign_up("bea%40example.com").await;
+    st.lock().unwrap().checkouts_fail = true;
+    let r = s.post(&format!("/d/{id}/buy"), "", Some(&bea)).await;
+    assert!(r.body.contains("Stripe can't be reached"), "{}", r.body);
+    assert_eq!(
+        s.scalar("SELECT count(*) FROM mf_orders WHERE status = 'pending'")
+            .await,
+        0
+    );
+    let r = s.post("/account/data/delete", "confirm=delete", Some(&seller)).await;
+    assert!(r.body.contains("Your MakerFoundry data is deleted"), "{}", r.body);
     assert_eq!(
         s.scalar(&format!("SELECT count(*) FROM mf_designs WHERE id = {id}"))
             .await,
