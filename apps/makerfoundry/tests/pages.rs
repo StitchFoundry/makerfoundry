@@ -118,6 +118,12 @@ async fn home_page_has_the_sell_block_how_it_works_and_questions() {
     assert!(body.contains("<h2>Sell your designs: you keep 90%</h2>"), "{body}");
     assert!(body.contains(r#"href="/signup">Upload your designs</a>"#), "{body}");
     assert!(body.contains("<h2>How it works</h2>") && body.contains("<h2>Questions</h2>"));
+    assert!(body.contains("<h2>Who it's for</h2>"), "{body}");
+    // with no database there are no designs, so no empty strips
+    assert!(
+        !body.contains("Featured designs") && !body.contains("Just added"),
+        "{body}"
+    );
 }
 
 #[tokio::test]

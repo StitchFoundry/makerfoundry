@@ -365,8 +365,8 @@ blockquote.quoted { margin: 0 0 1rem; padding: .5rem .8rem; border-left: 3px sol
 .kind-tabs { list-style: none; padding: 0; margin: 0 0 1rem; display: flex; flex-wrap: wrap; gap: .5rem; }
 .kind-tabs a { display: block; padding: .4rem .9rem; border: 1px solid var(--line); border-radius: 999px; background: var(--card); color: var(--fg); text-decoration: none; font-weight: 600; }
 .kind-tabs a:hover, .kind-tabs a[aria-current=page] { border-color: var(--accent); }
-.shelf { padding: 1rem 0 0; }
-.shelf h2 { font-size: 1.35rem; }
+.shelf, .strip { padding: 1rem 0 0; }
+.shelf h2, .strip h2 { font-size: 1.35rem; }
 .invite-shelf { background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: .75rem; padding: 1.25rem 1.4rem; margin: 1rem 0; }
 .kind-chip { display: inline-block; font-size: .8rem; border: 1px solid var(--line); border-radius: 999px; padding: 0 .5rem; }
 .cards .price { font-weight: 700; }
@@ -395,7 +395,7 @@ blockquote.quoted { margin: 0 0 1rem; padding: .5rem .8rem; border-left: 3px sol
     .filters summary::-webkit-details-marker { display: none; }
   }
 }
-.sell, .how, .faq { margin: 1.5rem 0; }
+.sell, .how, .faq, .who { margin: 1.5rem 0; }
 .steps { padding-left: 1.4rem; display: grid; gap: .5rem; }
 .faq details { border: 1px solid var(--line); border-radius: .5rem; background: var(--card); padding: .6rem 1rem; margin: 0 0 .5rem; }
 .faq summary { cursor: pointer; font-weight: 600; }

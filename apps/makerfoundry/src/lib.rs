@@ -609,6 +609,29 @@ async fn home(State(state): State<AppState>, headers: HeaderMap) -> Html<String>
             founding::SPOTS
         )
     };
+    // the hero's row: the six most downloaded free designs; below the shelves: the six newest
+    let featured = listings::strip(
+        &state,
+        "Featured designs",
+        ("/browse?price=free", "See all free designs"),
+        listings::Filter {
+            free: Some(true),
+            popular: true,
+            ..listings::Filter::default()
+        },
+    )
+    .await;
+    let newest = if sparse {
+        String::new()
+    } else {
+        listings::strip(
+            &state,
+            "Just added",
+            ("/browse", "Browse all designs"),
+            listings::Filter::default(),
+        )
+        .await
+    };
     let chips = {
         let three = if state.three_d {
             r#"<li><a href="/3d">3D print</a></li>"#
@@ -653,8 +676,10 @@ async fn home(State(state): State<AppState>, headers: HeaderMap) -> Html<String>
   sold by the makers who made them.</p>
   {call}
 </section>
+{featured}
 {chips}
 {shelves_or_invite}
+{newest}
 {picks}
 {made}
 <section class="kinds">
@@ -678,6 +703,10 @@ async fn home(State(state): State<AppState>, headers: HeaderMap) -> Html<String>
     <p>Share a design for free, or sell it: you keep 90% of the price less the card fee, paid
     monthly, and your designs stay yours.</p>
   </article>
+</section>
+<section class="design who">
+  <h2>Who it's for</h2>
+  <p>Embroiderers who want to preview a design stitch by stitch before they download it. Laser owners who want cut files with their real size. Anyone with a 3D printer who wants to turn a model before printing it.</p>
 </section>
 <section class="design sell">
   <h2>Sell your designs: you keep 90%</h2>
