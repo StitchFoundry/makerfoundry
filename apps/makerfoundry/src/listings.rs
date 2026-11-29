@@ -411,6 +411,31 @@ async fn shelf(state: &AppState, title: &str, more: (&str, &str), filter: Filter
     )
 }
 
+/// A compact home-page strip of up to six design cards; empty while there are none.
+pub async fn strip(state: &AppState, title: &str, more: (&str, &str), filter: Filter) -> String {
+    let Some(pool) = state.db.as_ref() else {
+        return String::new();
+    };
+    let found = find(
+        pool,
+        &Filter {
+            three_d: state.three_d,
+            ..filter
+        },
+        6,
+    )
+    .await;
+    if found.is_empty() {
+        return String::new();
+    }
+    format!(
+        r#"<section class="design strip"><h2>{title}</h2>{}<p><a href="{}">{}</a></p></section>"#,
+        cards_html(&found),
+        more.0,
+        more.1
+    )
+}
+
 /// The home page's shelves of design cards: trending (most saved in the last 7 days), newest, free, and founding
 /// creators' designs. Empty while there are none.
 pub async fn shelves(state: &AppState) -> String {
