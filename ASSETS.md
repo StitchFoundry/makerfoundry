@@ -12,3 +12,5 @@ the stylesheet (`apps/makerfoundry/static/site.css`), both by SiteSentrix, MIT O
 
 | Asset | Author | Source | Licence | Notes |
 |---|---|---|---|---|
+| `docs/images/landing-preview/home-desktop-1440.png` | Bruce Wattendorf (SiteSentrix) | Screenshot of MakerFoundry's own home page, taken 2026-11-29 | MIT OR Apache-2.0 | Review image for PR #210; not shipped in the app |
+| `docs/images/landing-preview/home-phone-390.png` | Bruce Wattendorf (SiteSentrix) | Screenshot of MakerFoundry's own home page, taken 2026-11-29 | MIT OR Apache-2.0 | Review image for PR #210; not shipped in the app |
