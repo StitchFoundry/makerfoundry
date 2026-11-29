@@ -948,6 +948,7 @@ pub async fn zip_for(storage: &Storage, pool: &PgPool, id: i64, d: &DesignRow) -
             .fetch_all(pool)
             .await
             .map_err(|e| e.to_string())?;
+    let list_names: Vec<(String, String)> = list.clone();
     let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(list.len());
     for (name, key) in list {
         let bytes = storage.get(&key).await?.ok_or_else(|| format!("{key} is missing"))?;
@@ -970,14 +971,8 @@ pub async fn zip_for(storage: &Storage, pool: &PgPool, id: i64, d: &DesignRow) -
     let key = new_key("zip")?;
     storage.put(&key, zip, "application/zip").await?;
     // two first downloads at once: the first one noted wins, the other's ZIP goes again
-    let noted: Option<String> =
-        sqlx::query_scalar("UPDATE mf_designs SET zip_key = $2 WHERE id = $1 AND zip_key IS NULL RETURNING zip_key")
-            .bind(id)
-            .bind(&key)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| e.to_string())?;
-    if noted.is_some() {
+    let noted = keep_zip(pool, id, &key, &list_names).await.map_err(|e| e.to_string())?;
+    if noted {
         return Ok(key);
     }
     let _ = storage.delete(&key).await;
@@ -986,7 +981,37 @@ pub async fn zip_for(storage: &Storage, pool: &PgPool, id: i64, d: &DesignRow) -
         .fetch_one(pool)
         .await
         .map_err(|e| e.to_string())?;
-    kept.ok_or_else(|| "no ZIP".to_string())
+    kept.ok_or_else(|| "the model's files changed while its ZIP was made".to_string())
+}
+
+/// Notes `key` as model `id`'s ZIP, made from `list` (name, key), if it has none yet and its
+/// files are still `list` → whether it was noted. The model's row is held while its files are
+/// compared, so a file added or removed meanwhile (whose `drop_zip` comes after) either shows here
+/// or forgets this ZIP after; a ZIP made from files that have since changed is never kept.
+async fn keep_zip(pool: &PgPool, id: i64, key: &str, list: &[(String, String)]) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let empty: Option<bool> = sqlx::query_scalar("SELECT zip_key IS NULL FROM mf_designs WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if empty != Some(true) {
+        return Ok(false);
+    }
+    let now: Vec<(String, String)> =
+        sqlx::query_as("SELECT file_name, file_key FROM mf_model_files WHERE design_id = $1 ORDER BY position")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+    if now != list {
+        return Ok(false);
+    }
+    sqlx::query("UPDATE mf_designs SET zip_key = $2 WHERE id = $1")
+        .bind(id)
+        .bind(key)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 // ---------------------------------------------------------------- print profiles (MF-45)
