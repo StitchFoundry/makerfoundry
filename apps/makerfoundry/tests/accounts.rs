@@ -14569,7 +14569,7 @@ async fn a_dispute_racing_a_customer_cancel_leaves_the_order_cancelled() {
     while s
         .scalar(
             "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'
-             AND query LIKE '%mf_shop_orders%dispute_id%'",
+             AND (query LIKE '%dispute_id FROM mf_shop_orders%' OR query LIKE '%dispute_prev_status = CASE%')",
         )
         .await
         == 0
