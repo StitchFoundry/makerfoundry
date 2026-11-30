@@ -74,8 +74,10 @@ pub async fn record_created(conn: &mut PgConnection, dispute: &Value) -> Result<
         return Ok(false);
     };
     let amount = dispute.get("amount").and_then(Value::as_i64).unwrap_or(0).max(0);
+    // held until the webhook's transaction ends, so a cancel committed meanwhile is read here and
+    // the pause is decided on the order's status as it stands (issue #212)
     let order: Option<(i64, String, Option<String>)> =
-        sqlx::query_as("SELECT id, status, dispute_id FROM mf_shop_orders WHERE stripe_payment_intent = $1")
+        sqlx::query_as("SELECT id, status, dispute_id FROM mf_shop_orders WHERE stripe_payment_intent = $1 FOR UPDATE")
             .bind(intent)
             .fetch_optional(&mut *conn)
             .await?;

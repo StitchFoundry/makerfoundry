@@ -14538,3 +14538,51 @@ fn derivative_licences_for_crochet() {
     }
     assert!(!allows_derivatives(None));
 }
+
+/// Issue #212: a dispute recorded while the customer's cancel holds the order reads the order
+/// after the cancel is committed, so a cancelled order isn't paused as `disputed` (its refund is
+/// already on its way; that's for an admin to settle).
+#[tokio::test]
+async fn a_dispute_racing_a_customer_cancel_leaves_the_order_cancelled() {
+    let Some((s, _state, _hub, st)) = open_shop().await else {
+        return;
+    };
+    paid_order(&s, &st).await;
+    s.pool_exec("UPDATE mf_shop_orders SET status = 'received'").await;
+    // the customer's cancel holds the row (not yet committed) while the dispute arrives
+    let mut cancel = s.pool.begin().await.unwrap();
+    sqlx::query("UPDATE mf_shop_orders SET status = 'cancelled', refund_due = true")
+        .execute(&mut *cancel)
+        .await
+        .unwrap();
+    let pool = s.pool.clone();
+    let webhook = tokio::spawn(async move {
+        let dispute = dispute_json("dp_race_1", "pi_cs_test_1", 24_349, "needs_response");
+        let mut tx = pool.begin().await.unwrap();
+        let found = makerfoundry::shop_orders::disputes::record_created(&mut tx, &dispute)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        found
+    });
+    let mut waited = 0;
+    while s
+        .scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'
+             AND query LIKE '%mf_shop_orders%dispute_id%'",
+        )
+        .await
+        == 0
+    {
+        assert!(waited < 200, "the dispute never reached the order's row");
+        waited += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    cancel.commit().await.unwrap();
+    assert!(webhook.await.unwrap());
+    let (status, dispute): (String, Option<String>) = sqlx::query_as("SELECT status, dispute_id FROM mf_shop_orders")
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!((status.as_str(), dispute.as_deref()), ("cancelled", Some("dp_race_1")));
+}
