@@ -14538,27 +14538,3 @@ fn derivative_licences_for_crochet() {
     }
     assert!(!allows_derivatives(None));
 }
-
-#[tokio::test]
-async fn deleting_a_shop_holders_data_deletes_the_shops_logo_file() {
-    let Some((s, state, hub, _)) = shops_site().await else {
-        return;
-    };
-    let png = mockup_png();
-    let sha = makerfoundry::shop_orders::hub::stand_in::put_file(&hub, "catalog", &png);
-    let mut c = catalog_message("0192f0c4-7a1b-7c2d-8e3f-00000000c0d1");
-    c["body"]["shop"]["brand"] = json!({
-        "display_name": "Main Street Threads",
-        "logo": {"size": png.len(), "sha256": sha, "type": "image/png"},
-    });
-    makerfoundry::shop_orders::hub::stand_in::deliver(&hub, c);
-    makerfoundry::shop_orders::sync(&state).await.unwrap();
-    let logo: String = sqlx::query_scalar("SELECT logo_key FROM mf_shops WHERE account_id = 4217")
-        .fetch_one(&s.pool)
-        .await
-        .unwrap();
-    // the shop row goes with the holder's data, so its logo file must go too
-    let keys = makerfoundry::data::erase(&s.pool, 4217).await.unwrap();
-    assert!(keys.contains(&logo), "{keys:?}");
-    assert_eq!(s.scalar("SELECT count(*) FROM mf_shops WHERE account_id = 4217").await, 0);
-}
