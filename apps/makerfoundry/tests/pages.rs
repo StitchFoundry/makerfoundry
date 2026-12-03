@@ -269,3 +269,13 @@ async fn the_analytics_script_is_served_as_javascript() {
     );
     assert!(body.contains("globalPrivacyControl"));
 }
+
+/// Scroll-in motion on the home page is CSS only and sits behind the reduced-motion guard (issue #206).
+#[tokio::test]
+async fn scroll_in_animation_respects_reduced_motion() {
+    let (_, _, css) = get("/static/site.css").await;
+    let start = css.find("animation-timeline").unwrap();
+    let guard = css.find("@media (prefers-reduced-motion: no-preference)").unwrap();
+    assert!(guard < start, "the animation must sit inside the guard");
+    assert!(!css.contains("IntersectionObserver"));
+}

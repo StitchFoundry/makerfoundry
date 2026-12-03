@@ -5,6 +5,8 @@ files**: free designs shared openly, paid designs sold through MakerFoundry. Par
 [StitchFoundry](https://stitchfoundry.app) family.
 
 ## Status
+Home page refresh (issue #206): the sell block (you keep 90%), how it works, who it's for, featured and newest designs and a FAQ are live (#210). The blocks scroll in with CSS only, and not at all for reduced motion. An "All Foundry apps" block is still to do.
+
 October 2026: **MF-0** (workspace) done: a Rust web service with a home page and `/health`, CI,
 and a Dockerfile, live on Railway at <https://makerfoundry-production.up.railway.app>
 ([`docs/deploy.md`](docs/deploy.md)). **MF-1** (accounts) done and live: sign up, in and out with a Foundry Account, and a

@@ -605,3 +605,5 @@ one's checksum when it starts.)
   (DMCA-1084865, renew before November 2029); shown on `/dmca` from `MF_DMCA_AGENT`.
 - ~~**Accounts**~~: **decided 2026-10-19: the StitchFoundry cloud accounts** (see "Accounts (MF-1)").
 - **Domain**: makerfoundry.app (and patternfoundry.app held for the sewing-pattern app).
+
+- **Landing page refresh (issue #206)**: slices 1 and 2 merged (#210); scroll-in with a `prefers-reduced-motion` guard added; next: an "All Foundry apps" block and a Lighthouse run on the deployed page.
