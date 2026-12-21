@@ -271,7 +271,8 @@ pub async fn erase(pool: &PgPool, account: i64) -> Result<Vec<String>, sqlx::Err
          UNION ALL SELECT photo_key FROM mf_makes WHERE design_id = ANY($1) OR account_id = $2
          UNION ALL SELECT thumb_key FROM mf_makes WHERE design_id = ANY($1) OR account_id = $2
          UNION ALL SELECT f.file_key FROM mf_import_files f JOIN mf_imports i ON i.id = f.import_id
-                   WHERE i.account_id = $2 AND f.file_key IS NOT NULL",
+                   WHERE i.account_id = $2 AND f.file_key IS NOT NULL
+         UNION ALL SELECT logo_key FROM mf_shops WHERE account_id = $2 AND logo_key IS NOT NULL",
     )
     .bind(&gone)
     .bind(account)
