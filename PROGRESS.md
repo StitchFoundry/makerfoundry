@@ -1,5 +1,7 @@
 # Progress
 
+- 2026-12-22 #101 (slice 1 of the OrcaSlicer button): `model3d/slicer_link.rs` builds `orcaslicer://open?file=<https link>`; nothing calls it yet. `cargo xtask ci` green with DB tests. Left: download route and button behind a flag, then a test on real installs.
+
 - 2026-11-29 #75 (slices 1-2, docs only): `docs/plan.md` and `docs/3d-hub-plan.md` no longer name other sites ("Creative Commons and open licences"). Left: feature-matrix move, xtask brand checks, #38 retitle, import API-terms check.
 
 - 2026-11-26 #50: `parse_dollars` accepts only one leading `$` (`$$4` is refused); test added; `cargo xtask ci` green, Docker build not run here (no daemon).
