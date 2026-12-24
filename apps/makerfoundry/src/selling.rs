@@ -124,6 +124,10 @@ const CHECKOUT_SECS: i64 = 2 * 3600;
 /// Orders never paid for, a day on (long after their checkout page has gone), expire. Run every
 /// few minutes; → how many.
 pub async fn expire_orders(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    // a refund or dispute held 90 days names no order of ours (the Stripe account is shared: #226)
+    sqlx::query("DELETE FROM mf_stripe_held WHERE received_at < now() - interval '90 days'")
+        .execute(pool)
+        .await?;
     sqlx::query(
         "UPDATE mf_orders SET status = 'expired' WHERE status = 'pending' AND created_at < now() - interval '1 day'",
     )
@@ -1206,43 +1210,23 @@ async fn handle_event(pool: &PgPool, event: &Value) -> Result<bool, sqlx::Error>
                     .await
                     .map_err(sqlx::Error::Protocol)?;
             }
-        }
-        "charge.refunded" => {
-            // a full refund ends the sale; a partial one (made in the Stripe Dashboard, issue #91)
-            // is recorded and the sale goes on
-            let full = object.get("refunded").and_then(Value::as_bool) == Some(true);
-            let so_far = object.get("amount_refunded").and_then(Value::as_i64).unwrap_or(0);
             if let Some(intent) = object.get("payment_intent").and_then(Value::as_str) {
-                let order: Option<i64> =
-                    sqlx::query_scalar("SELECT id FROM mf_orders WHERE stripe_payment_intent = $1")
-                        .bind(intent)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                if let Some(order) = order {
-                    if full {
-                        record_refund(&mut tx, order).await?;
-                    } else if so_far > 0 {
-                        crate::refunds::record_partial(&mut tx, order, so_far).await?;
-                    }
-                    // whether Stripe reversed the seller's transfer is checked after (`refunds::check`)
-                    sqlx::query("UPDATE mf_orders SET refund_check_due = true WHERE id = $1")
-                        .bind(order)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                // an order from a shop (MF-84)
-                if full {
-                    crate::shop_orders::after::refunded_by_stripe(&mut tx, intent).await?;
-                }
+                apply_held(&mut tx, intent).await?;
+            }
+        }
+        // (a refund or dispute heard before its payment's confirmation is held until then: #226)
+        "charge.refunded" | "charge.dispute.created" | "charge.dispute.closed" => {
+            let intent = object.get("payment_intent").and_then(Value::as_str).unwrap_or("");
+            if is_stripe_id(intent, "pi_") && !intent_known(&mut tx, intent).await? {
+                hold(&mut tx, id, kind, intent, object).await?;
+            } else {
+                charge_event(&mut tx, kind, object).await?;
             }
         }
         "account.updated" => {
             let at = event.get("created").and_then(Value::as_i64).unwrap_or_else(now_secs);
             save_status(&mut tx, object, at).await?;
         }
-        // chargebacks (issue #90): the order blocked, or unblocked; the money moves after
-        "charge.dispute.created" => crate::disputes::record_created(&mut tx, object).await?,
-        "charge.dispute.closed" => crate::disputes::record_closed(&mut tx, object).await?,
         "checkout.session.expired" => {
             sqlx::query("UPDATE mf_orders SET status = 'expired' WHERE stripe_session = $1 AND status = 'pending'")
                 .bind(object.get("id").and_then(Value::as_str).unwrap_or(""))
@@ -1252,6 +1236,114 @@ async fn handle_event(pool: &PgPool, event: &Value) -> Result<bool, sqlx::Error>
         _ => {}
     }
     tx.commit().await.map(|()| true)
+}
+
+/// A refund or dispute event for a payment, applied in the webhook's transaction.
+async fn charge_event(conn: &mut PgConnection, kind: &str, object: &Value) -> Result<(), sqlx::Error> {
+    match kind {
+        // chargebacks (issue #90): the order blocked, or unblocked; the money moves after
+        "charge.dispute.created" => crate::disputes::record_created(conn, object).await,
+        "charge.dispute.closed" => crate::disputes::record_closed(conn, object).await,
+        "charge.refunded" => {
+            // a full refund ends the sale; a partial one (made in the Stripe Dashboard, issue #91)
+            // is recorded and the sale goes on
+            let full = object.get("refunded").and_then(Value::as_bool) == Some(true);
+            let so_far = object.get("amount_refunded").and_then(Value::as_i64).unwrap_or(0);
+            if let Some(intent) = object.get("payment_intent").and_then(Value::as_str) {
+                let order: Option<i64> =
+                    sqlx::query_scalar("SELECT id FROM mf_orders WHERE stripe_payment_intent = $1")
+                        .bind(intent)
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                if let Some(order) = order {
+                    if full {
+                        record_refund(&mut *conn, order).await?;
+                    } else if so_far > 0 {
+                        crate::refunds::record_partial(&mut *conn, order, so_far).await?;
+                    }
+                    // whether Stripe reversed the seller's transfer is checked after (`refunds::check`)
+                    sqlx::query("UPDATE mf_orders SET refund_check_due = true WHERE id = $1")
+                        .bind(order)
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                // an order from a shop (MF-84)
+                if full {
+                    crate::shop_orders::after::refunded_by_stripe(&mut *conn, intent).await?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// What a held event keeps of its object: ids, amounts and status (never a name, an address or
+/// card details).
+const HELD_KEYS: [&str; 7] = [
+    "id",
+    "object",
+    "payment_intent",
+    "refunded",
+    "amount_refunded",
+    "amount",
+    "status",
+];
+
+/// Whether a design order or a shop order has been paid with `intent`.
+async fn intent_known(conn: &mut PgConnection, intent: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM mf_orders WHERE stripe_payment_intent = $1)
+             OR EXISTS (SELECT 1 FROM mf_shop_orders WHERE stripe_payment_intent = $1)",
+    )
+    .bind(intent)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// A refund or dispute for a payment no order has yet (Stripe sends events in any order,
+/// https://docs.stripe.com/webhooks#event-ordering): kept until the payment is confirmed (#226).
+async fn hold(
+    conn: &mut PgConnection,
+    event: &str,
+    kind: &str,
+    intent: &str,
+    object: &Value,
+) -> Result<(), sqlx::Error> {
+    let kept: serde_json::Map<String, Value> = HELD_KEYS
+        .iter()
+        .filter_map(|k| object.get(*k).map(|v| ((*k).to_string(), v.clone())))
+        .collect();
+    sqlx::query(
+        "INSERT INTO mf_stripe_held (event_id, kind, intent, object) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (event_id) DO NOTHING",
+    )
+    .bind(event)
+    .bind(kind)
+    .bind(intent)
+    .bind(Value::Object(kept))
+    .execute(&mut *conn)
+    .await
+    .map(|_| ())
+}
+
+/// Once an order has been paid with `intent`: the refunds and disputes held for it applied, in the
+/// order they came, and forgotten. (The money steps follow from the refund and dispute sweeps.)
+async fn apply_held(conn: &mut PgConnection, intent: &str) -> Result<(), sqlx::Error> {
+    if !intent_known(conn, intent).await? {
+        return Ok(());
+    }
+    let held: Vec<(String, Value)> = sqlx::query_as(
+        "WITH gone AS (DELETE FROM mf_stripe_held WHERE intent = $1 RETURNING id, kind, object)
+         SELECT kind, object FROM gone ORDER BY id",
+    )
+    .bind(intent)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (kind, object) in &held {
+        charge_event(conn, kind, object).await?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- the buyer's library
@@ -1283,7 +1375,11 @@ pub async fn library(State(state): State<AppState>, headers: HeaderMap, Query(q)
                 Ok(session) => {
                     let done = async {
                         let mut tx = pool.begin().await?;
-                        confirm_paid(&mut tx, order, &session).await?;
+                        if confirm_paid(&mut tx, order, &session).await?
+                            && let Some(intent) = session.get("payment_intent").and_then(Value::as_str)
+                        {
+                            apply_held(&mut tx, intent).await?;
+                        }
                         tx.commit().await
                     };
                     if let Err(e) = done.await {
