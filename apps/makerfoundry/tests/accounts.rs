@@ -14613,16 +14613,6 @@ async fn a_makers_print_settings_show_on_the_model_page_and_an_empty_note_is_hid
     let export = s.get("/account/data.json", Some(&ann)).await;
     assert!(export.body.contains("PETG"), "{}", export.body);
     // someone else can't change it
-    std::fs::write(
-        "/tmp/claude-0/-home-user-makerfoundry/afa774ac-39b9-5dbb-8616-c4ce4ecf19d5/scratchpad/model.html",
-        &page.body,
-    )
-    .unwrap();
-    std::fs::write(
-        "/tmp/claude-0/-home-user-makerfoundry/afa774ac-39b9-5dbb-8616-c4ce4ecf19d5/scratchpad/manage.html",
-        s.get(&format!("/designs/{id}"), Some(&ann)).await.body,
-    )
-    .unwrap();
     let bob = model_maker(&s, "bob%40example.com", "bob").await;
     let r = s.post(&format!("/3d/{id}/settings"), "material=ABS", Some(&bob)).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
