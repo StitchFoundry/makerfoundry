@@ -331,6 +331,10 @@ Progress (test-first, from `docs/3d-hub-test-plan.md`):
   `script-src 'self'` and `connect-src 'self'`; every other page keeps the old policy (tested).
   Checked in Chromium: it draws, turns, fits a phone, no console errors. Models uploaded before
   this keep their pictures only.
+- **Print-settings note, built 2026-12-24** (#198): a maker can add material, nozzle, layer
+  height, infill, supports and orientation to a 3D model (all optional, checked and capped;
+  `model3d/settings.rs`); the model page shows a card, nothing when empty; it is in the maker's
+  data download.
 - **MF-58 legal wording for 3D, drafted 2026-10-30** (#26): `docs/legal/3d-draft.md`, for the
   owner's approval (and ideally a lawyer's read of the remix rules): Terms §§ 5 and 6 (3D models,
   licences, remixes, imports, rebuilt files, print settings, likes, the showcase consent and

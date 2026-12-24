@@ -34,7 +34,7 @@ approval links (a shop sends a customer a proof to approve), its wording in the 
 Privacy Policy; switched off until the owner sets `MF_PROOF_KEY` and `MF_PROOFS=yes`. **MakerFoundry 3D** (MF-35 to MF-59, issues #3 to #36) built: STL, 3MF, OBJ and STEP models with
 our own readers, rebuilt 3MFs, server-drawn pictures and a 3D viewer, print profiles, remixes with
 licence rules, likes, search, bulk import, the opt-in showcase, founding creators, contests, a
-public API; switched off for everyone but admins and founding creators until the owner approves
+public API, a maker's print-settings note; switched off for everyone but admins and founding creators until the owner approves
 its wording ([`docs/legal/3d-draft.md`](docs/legal/3d-draft.md)) and sets `MF_3D=yes`. Its
 outside services (Thingiverse import, virus scanning, social posting, email notices, STEP
 previews, OpenSCAD customizing) and points are built and tested against stand-ins, each off until
