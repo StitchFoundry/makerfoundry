@@ -10787,6 +10787,83 @@ async fn files_added_at_once_keep_a_model_within_its_file_cap() {
     assert_eq!(turned_away, 2, "the other two are told why");
 }
 
+/// Issue #229: two of a model's printable files deleted at the same moment leave one, and the
+/// model's main file is still one of its files. (The test holds the per-model lock while both
+/// deletes are sent, then lets them go together.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_deleted_at_once_keep_a_printable_file() {
+    let Some(s) = site_3d(Vec::new(), true).await else {
+        return;
+    };
+    let (cookie, id) = published_model(&s, "maker%40example.com", "maker").await;
+    let r = add_model_files(&s, &cookie, id, &[("second.stl", stl_cube(5.0))]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let printable: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM mf_model_files WHERE design_id = $1 AND role IN ('mesh', 'project')")
+            .bind(id)
+            .fetch_all(&s.pool)
+            .await
+            .unwrap();
+    // only the two printable files, whatever else the model holds
+    for extra in printable.iter().skip(2) {
+        sqlx::query("DELETE FROM mf_model_files WHERE id = $1")
+            .bind(extra)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
+    let mut hold = s.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("mf-model-files-{id}"))
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let sends: Vec<_> = printable
+        .iter()
+        .take(2)
+        .map(|fid| {
+            let app = s.app.clone();
+            let req = Request::post(format!("/3d/{id}/files/{fid}/delete"))
+                .header(header::HOST, HOST)
+                .header(header::ORIGIN, format!("https://{HOST}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, cookie.clone())
+                .body(Body::empty())
+                .unwrap();
+            tokio::spawn(async move {
+                let resp = app.oneshot(req).await.unwrap();
+                String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned()
+            })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    hold.commit().await.unwrap();
+    let mut answers = Vec::new();
+    for send in sends {
+        answers.push(send.await.unwrap());
+    }
+    assert_eq!(
+        s.scalar(&format!(
+            "SELECT count(*) FROM mf_model_files WHERE design_id = {id} AND role IN ('mesh', 'project')"
+        ))
+        .await,
+        1
+    );
+    assert_eq!(
+        s.scalar(&format!(
+            "SELECT count(*) FROM mf_designs d JOIN mf_model_files f ON f.design_id = d.id AND f.file_key = d.file_key WHERE d.id = {id}"
+        ))
+        .await,
+        1,
+        "the model's main file is one it still has"
+    );
+    let told = answers
+        .iter()
+        .filter(|r| r.contains("at least one STL, 3MF or OBJ"))
+        .count();
+    assert_eq!(told, 1, "the other delete is told why");
+}
+
 /// Issue #187: API keys made at the same moment can't take an account past five. (Spawned on a
 /// multi-threaded runtime: interleaved on one task, these requests run one after another.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
