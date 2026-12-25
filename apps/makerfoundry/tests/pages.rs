@@ -119,6 +119,8 @@ async fn home_page_has_the_sell_block_how_it_works_and_questions() {
     assert!(body.contains(r#"href="/signup">Upload your designs</a>"#), "{body}");
     assert!(body.contains("<h2>How it works</h2>") && body.contains("<h2>Questions</h2>"));
     assert!(body.contains("<h2>Who it's for</h2>"), "{body}");
+    assert!(body.contains("<h2>All Foundry apps</h2>"));
+    assert!(body.contains(r#"<a href="https://stitchfoundry.app/apps/">See all Foundry apps</a>"#));
     // with no database there are no designs, so no empty strips
     assert!(
         !body.contains("Featured designs") && !body.contains("Just added"),
@@ -268,4 +270,14 @@ async fn the_analytics_script_is_served_as_javascript() {
             .starts_with("text/javascript")
     );
     assert!(body.contains("globalPrivacyControl"));
+}
+
+/// Scroll-in motion on the home page is CSS only and sits behind the reduced-motion guard (issue #206).
+#[tokio::test]
+async fn scroll_in_animation_respects_reduced_motion() {
+    let (_, _, css) = get("/static/site.css").await;
+    let start = css.find("animation-timeline").unwrap();
+    let guard = css.find("@media (prefers-reduced-motion: no-preference)").unwrap();
+    assert!(guard < start, "the animation must sit inside the guard");
+    assert!(!css.contains("IntersectionObserver"));
 }
