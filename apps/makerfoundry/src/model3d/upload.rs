@@ -1348,72 +1348,93 @@ pub async fn remove_file(
     if !same_origin(&headers) {
         return forbidden();
     }
-    let (user, pool, d) = match own_model(&state, &headers, id).await {
+    let (user, pool, _) = match own_model(&state, &headers, id).await {
         Ok(o) => o,
         Err(r) => return r,
     };
     let Some(storage) = state.storage.as_ref() else {
         return not_found();
     };
-    let row: Option<FileKeys> = sqlx::query_as(
-        "SELECT role, file_key, thumb_key, view_keys, mesh_key FROM mf_model_files WHERE id = $1 AND design_id = $2",
-    )
-    .bind(file)
-    .bind(id)
-    .fetch_optional(&pool)
-    .await
-    .ok()
-    .flatten();
-    let Some((role, key, thumb, views, mesh)) = row else {
-        return not_found();
-    };
-    let printable: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM mf_model_files WHERE design_id = $1 AND role IN ('mesh', 'project')")
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .unwrap_or(0);
-    let problem = if crate::selling::has_sales(&pool, id).await {
-        Some("People have bought this model, so its files are kept for their downloads.")
-    } else if matches!(role.as_str(), "mesh" | "project") && printable <= 1 {
-        Some("A model needs at least one STL, 3MF or OBJ file to print from.")
-    } else {
-        None
-    };
-    if let Some(p) = problem {
+    if crate::selling::has_sales(&pool, id).await {
+        let p = "People have bought this model, so its files are kept for their downloads.";
         return crate::designs::manage_page(&state, &pool, &user, id, p).await;
     }
-    if let Err(e) = sqlx::query("DELETE FROM mf_model_files WHERE id = $1 AND design_id = $2")
+    // counted, removed and the main file moved under the per-model lock adds take (#170), so two
+    // deletes sent at once can't both pass the last-printable-file check (#229)
+    let removed = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("mf-model-files-{id}"))
+            .execute(&mut *tx)
+            .await?;
+        let row: Option<FileKeys> = sqlx::query_as(
+            "SELECT role, file_key, thumb_key, view_keys, mesh_key FROM mf_model_files WHERE id = $1 AND design_id = $2",
+        )
         .bind(file)
         .bind(id)
-        .execute(&pool)
-        .await
-    {
-        eprintln!("model3d: remove {file}: {e}");
-        return crate::designs::manage_page(&state, &pool, &user, id, "The file couldn't be removed just now.").await;
-    }
-    // the model's own file moves to the next printable one
-    if d.file_key == key {
-        let _ = sqlx::query(
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((role, key, thumb, views, mesh)) = row else {
+            return Ok(Removed::Missing);
+        };
+        let printable: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM mf_model_files WHERE design_id = $1 AND role IN ('mesh', 'project')",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if matches!(role.as_str(), "mesh" | "project") && printable <= 1 {
+            return Ok(Removed::LastPrintable);
+        }
+        sqlx::query("DELETE FROM mf_model_files WHERE id = $1 AND design_id = $2")
+            .bind(file)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        // the model's own file moves to the next printable one
+        sqlx::query(
             "UPDATE mf_designs d SET file_name = f.file_name, file_key = f.file_key, file_bytes = f.file_bytes, format = f.format,
                     width_mm = f.size_mm[1], height_mm = f.size_mm[2]
              FROM (SELECT * FROM mf_model_files WHERE design_id = $1 AND role IN ('mesh', 'project') ORDER BY position LIMIT 1) f
-             WHERE d.id = $1",
+             WHERE d.id = $1 AND d.file_key = $2",
         )
         .bind(id)
-        .execute(&pool)
-        .await;
+        .bind(&key)
+        .execute(&mut *tx)
+        .await?;
+        super::search::refresh_facets(&mut *tx, id).await?;
+        tx.commit().await?;
+        let mut keys = vec![key];
+        keys.extend(thumb);
+        keys.extend(views);
+        keys.extend(mesh);
+        Ok::<_, sqlx::Error>(Removed::Done(keys))
     }
-    if let Err(e) = super::search::refresh_facets(&pool, id).await {
-        eprintln!("model3d: facets {id}: {e}");
-    }
-    let mut keys = vec![key];
-    keys.extend(thumb);
-    keys.extend(views);
-    keys.extend(mesh);
+    .await;
+    let keys = match removed {
+        Ok(Removed::Done(keys)) => keys,
+        Ok(Removed::Missing) => return not_found(),
+        Ok(Removed::LastPrintable) => {
+            let p = "A model needs at least one STL, 3MF or OBJ file to print from.";
+            return crate::designs::manage_page(&state, &pool, &user, id, p).await;
+        }
+        Err(e) => {
+            eprintln!("model3d: remove {file}: {e}");
+            return crate::designs::manage_page(&state, &pool, &user, id, "The file couldn't be removed just now.")
+                .await;
+        }
+    };
     forget(storage, &keys).await;
     drop_zip(storage, &pool, id).await;
     Redirect::to(&format!("/designs/{id}")).into_response()
+}
+
+/// What `remove_file`'s transaction did.
+enum Removed {
+    /// Removed; these stored keys can go.
+    Done(Vec<String>),
+    Missing,
+    LastPrintable,
 }
 
 #[cfg(test)]
