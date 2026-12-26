@@ -160,3 +160,127 @@ pub async fn settle_all(stripe: &Stripe, pool: &PgPool) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    use super::*;
+
+    /// The forms posted to the stand-in, as their fields.
+    type Seen = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+
+    /// A stand-in for Stripe that answers every calculation with `status` and `answer`.
+    async fn stripe(status: StatusCode, answer: Value) -> (Stripe, Seen) {
+        let seen = Seen::default();
+        let kept = seen.clone();
+        let app = axum::Router::new().route(
+            "/v1/tax/calculations",
+            axum::routing::post(move |axum::Form(form): axum::Form<Vec<(String, String)>>| async move {
+                kept.lock().unwrap().push(form);
+                (status, axum::Json(answer))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let stripe = Stripe::new(&address, "sk_test_x", Vec::new(), "http://localhost").unwrap();
+        (stripe, seen)
+    }
+
+    fn to(line2: &str) -> Address {
+        Address {
+            name: "A Customer".into(),
+            line1: "1 Main St".into(),
+            line2: line2.into(),
+            city: "Albany".into(),
+            region: "NY".into(),
+            postcode: "12207".into(),
+            country: "US".into(),
+        }
+    }
+
+    /// The tax on $20.00 of goods with $5.00 shipping, when Stripe answers `answer`.
+    async fn answered(answer: Value) -> Result<(i64, String), String> {
+        let (stripe, _) = stripe(StatusCode::OK, answer).await;
+        calculate(&stripe, "SKU-1", 2000, 500, &to("")).await
+    }
+
+    #[tokio::test]
+    async fn tax_from_nothing_up_to_the_whole_order_is_taken() {
+        for tax in [0, 1, 175, 2500] {
+            let got = answered(json!({"id": "taxcalc_1", "tax_amount_exclusive": tax})).await;
+            assert_eq!(got, Ok((tax, "taxcalc_1".to_string())), "{tax}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_impossible_or_missing_amount_is_refused() {
+        for tax in [
+            json!(-1),
+            json!(2501),
+            json!(i64::MAX),
+            json!(u64::MAX),
+            json!(1.5),
+            json!("175"),
+            Value::Null,
+        ] {
+            let got = answered(json!({"id": "taxcalc_1", "tax_amount_exclusive": tax.clone()})).await;
+            assert!(got.is_err(), "{tax}");
+        }
+        assert!(answered(json!({"id": "taxcalc_1"})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_id_that_is_not_a_calculation_is_refused() {
+        let longest = format!("taxcalc_{}", "a".repeat(255 - "taxcalc_".len()));
+        assert!(
+            answered(json!({"id": longest, "tax_amount_exclusive": 1}))
+                .await
+                .is_ok()
+        );
+        for id in [
+            json!(format!("{longest}a")),
+            json!(""),
+            json!("tax_1"),
+            json!("taxcalc_1/../2"),
+            json!("taxcalc_1 2"),
+            json!(7),
+            Value::Null,
+        ] {
+            let got = answered(json!({"id": id.clone(), "tax_amount_exclusive": 1})).await;
+            assert!(got.is_err(), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stripes_own_error_is_not_shown_to_the_customer() {
+        let (stripe, _) = stripe(
+            StatusCode::BAD_REQUEST,
+            json!({"error": {"message": "internal detail"}}),
+        )
+        .await;
+        let e = calculate(&stripe, "SKU-1", 2000, 500, &to("")).await.unwrap_err();
+        assert!(e.starts_with("The sales tax couldn't be worked out"), "{e}");
+        assert!(!e.contains("internal detail"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn the_request_leaves_out_what_is_empty_and_cuts_a_long_reference() {
+        let (stripe, seen) = stripe(StatusCode::OK, json!({"id": "taxcalc_1", "tax_amount_exclusive": 0})).await;
+        let sku = "é".repeat(41);
+        calculate(&stripe, &sku, 2000, 0, &to("")).await.unwrap();
+        calculate(&stripe, "SKU-1", 2000, 500, &to("Unit 2")).await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        let field = |i: usize, name: &str| seen[i].iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        let line2 = "customer_details[address][line2]";
+        assert_eq!(field(0, "line_items[0][reference]"), Some("é".repeat(40).as_str()));
+        assert_eq!(field(0, "line_items[0][amount]"), Some("2000"));
+        assert_eq!((field(0, "shipping_cost[amount]"), field(0, line2)), (None, None));
+        assert_eq!(field(1, "shipping_cost[amount]"), Some("500"));
+        assert_eq!(field(1, line2), Some("Unit 2"));
+    }
+}
