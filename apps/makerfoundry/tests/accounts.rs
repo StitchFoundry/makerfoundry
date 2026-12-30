@@ -7090,6 +7090,55 @@ async fn thirty_files_across_several_models_group_by_name() {
     );
 }
 
+/// Issue #230: two drafts requests for one import at once (a double-click) never make a model
+/// twice: while one is making drafts, the other is turned away; afterwards the lock is let go.
+#[tokio::test]
+async fn two_drafts_requests_at_once_make_each_model_once() {
+    let Some(s) = site_3d(Vec::new(), true).await else {
+        return;
+    };
+    let cookie = s.join("maker%40example.com").await;
+    let files = [("planter.stl", stl_cube(10.0)), ("vase.stl", stl_cube(8.0))];
+    let r = import_files(&s, &cookie, &files).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let iid = import_id(r.location());
+    // another drafts request for this import is part-way through (it holds the lock)
+    let mut other = s.pool.begin().await.unwrap();
+    let held: bool = sqlx::query_scalar(makerfoundry::model3d::import::DRAFTS_LOCK)
+        .bind(makerfoundry::model3d::import::drafts_lock_key(iid))
+        .fetch_one(&mut *other)
+        .await
+        .unwrap();
+    assert!(held);
+    let r = s.post(&format!("/3d/import/{iid}/drafts"), "", Some(&cookie)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("already being made"), "{}", r.body);
+    assert_eq!(
+        s.scalar(&format!("SELECT count(*) FROM mf_designs WHERE import_id = {iid}"))
+            .await,
+        0,
+        "the second request makes nothing"
+    );
+    other.rollback().await.unwrap();
+    // once the other is done, the drafts are made, once each
+    let r = s.post(&format!("/3d/import/{iid}/drafts"), "", Some(&cookie)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let r = s.post(&format!("/3d/import/{iid}/drafts"), "", Some(&cookie)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(
+        s.scalar(&format!("SELECT count(*) FROM mf_designs WHERE import_id = {iid}"))
+            .await,
+        2
+    );
+    let mut after = s.pool.begin().await.unwrap();
+    let free: bool = sqlx::query_scalar(makerfoundry::model3d::import::DRAFTS_LOCK)
+        .bind(makerfoundry::model3d::import::drafts_lock_key(iid))
+        .fetch_one(&mut *after)
+        .await
+        .unwrap();
+    assert!(free, "the lock is let go when drafts are done");
+}
+
 #[tokio::test]
 async fn a_zip_with_nested_folders_groups_by_folder() {
     let Some(s) = site_3d(Vec::new(), true).await else {
@@ -7692,6 +7741,64 @@ async fn draft_to_publish_end_to_end() {
     assert_eq!(page.status, StatusCode::OK);
     assert!(page.body.contains("hook.stl") && page.body.contains("Household"));
     s.dump_page("import-done", &review, Some(&cookie)).await;
+}
+
+/// Issue #233: two bulk publishes sent at once (a double-click) both read the same drafts; the
+/// one whose update finds a draft already published changes nothing, so it gives no second
+/// showcase consent (and sends no second remix notice). The drafts' rows are held while both
+/// requests reach their updates.
+#[tokio::test]
+async fn two_bulk_publishes_at_once_give_each_consent_once() {
+    let Some(s) = site_3d(Vec::new(), true).await else {
+        return;
+    };
+    let (cookie, iid) = three_model_import(&s).await;
+    s.post(&format!("/3d/import/{iid}/drafts"), "", Some(&cookie)).await;
+    s.post(
+        &format!("/3d/import/{iid}/details"),
+        "category=household&licence=cc-by",
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        s.scalar("SELECT count(*) FROM mf_designs WHERE status = 'draft'").await,
+        3
+    );
+    let mut hold = s.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM mf_designs FOR UPDATE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let path = format!("/3d/import/{iid}/publish");
+    let release = async {
+        let mut waited = 0;
+        while s
+            .scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'
+                 AND query LIKE '%SET status = ''published'', published_at%'",
+            )
+            .await
+            < 2
+        {
+            assert!(waited < 200, "the publishes never reached the drafts' rows");
+            waited += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        hold.commit().await.unwrap();
+    };
+    let (a, b, ()) = tokio::join!(
+        s.post(&path, "confirm=yes&showcase=yes", Some(&cookie)),
+        s.post(&path, "confirm=yes&showcase=yes", Some(&cookie)),
+        release
+    );
+    assert_eq!(a.location(), format!("/3d/import/{iid}"), "{}", a.body);
+    assert_eq!(b.location(), format!("/3d/import/{iid}"), "{}", b.body);
+    assert_eq!(
+        s.scalar("SELECT count(*) FROM mf_designs WHERE status = 'published'")
+            .await,
+        3
+    );
+    assert_eq!(s.scalar("SELECT count(*) FROM mf_showcase_consents").await, 3);
 }
 
 // ---------------------------------------------------------------- print profiles (MF-43)

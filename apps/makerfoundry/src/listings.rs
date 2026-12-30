@@ -1748,6 +1748,8 @@ pub async fn publish(
         .execute(&pool)
         .await;
     match done {
+        // a double-click's second publish finds it published already: nothing more to do (#233)
+        Ok(done) if done.rows_affected() == 0 => Redirect::to(&format!("/d/{id}/{}", slug(&d.title))).into_response(),
         Ok(_) => {
             if state.launched {
                 crate::legal::agree(&pool, user.account_id, &[&crate::legal::SELLER_TERMS]).await;
