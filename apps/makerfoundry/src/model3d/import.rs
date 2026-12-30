@@ -787,7 +787,9 @@ pub async fn publish(
         .bind(did)
         .execute(&pool)
         .await
-        .is_ok()
+        // a draft another request published meanwhile changes no row: its notice and consent
+        // were that request's (#233)
+        .is_ok_and(|done| done.rows_affected() == 1)
         {
             published += 1;
             crate::notices::remix(&state, &pool, did, user.account_id).await;
