@@ -7652,6 +7652,64 @@ async fn draft_to_publish_end_to_end() {
     s.dump_page("import-done", &review, Some(&cookie)).await;
 }
 
+/// Issue #233: two bulk publishes sent at once (a double-click) both read the same drafts; the
+/// one whose update finds a draft already published changes nothing, so it gives no second
+/// showcase consent (and sends no second remix notice). The drafts' rows are held while both
+/// requests reach their updates.
+#[tokio::test]
+async fn two_bulk_publishes_at_once_give_each_consent_once() {
+    let Some(s) = site_3d(Vec::new(), true).await else {
+        return;
+    };
+    let (cookie, iid) = three_model_import(&s).await;
+    s.post(&format!("/3d/import/{iid}/drafts"), "", Some(&cookie)).await;
+    s.post(
+        &format!("/3d/import/{iid}/details"),
+        "category=household&licence=cc-by",
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(
+        s.scalar("SELECT count(*) FROM mf_designs WHERE status = 'draft'").await,
+        3
+    );
+    let mut hold = s.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM mf_designs FOR UPDATE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let path = format!("/3d/import/{iid}/publish");
+    let release = async {
+        let mut waited = 0;
+        while s
+            .scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'
+                 AND query LIKE '%SET status = ''published'', published_at%'",
+            )
+            .await
+            < 2
+        {
+            assert!(waited < 200, "the publishes never reached the drafts' rows");
+            waited += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        hold.commit().await.unwrap();
+    };
+    let (a, b, ()) = tokio::join!(
+        s.post(&path, "confirm=yes&showcase=yes", Some(&cookie)),
+        s.post(&path, "confirm=yes&showcase=yes", Some(&cookie)),
+        release
+    );
+    assert_eq!(a.location(), format!("/3d/import/{iid}"), "{}", a.body);
+    assert_eq!(b.location(), format!("/3d/import/{iid}"), "{}", b.body);
+    assert_eq!(
+        s.scalar("SELECT count(*) FROM mf_designs WHERE status = 'published'")
+            .await,
+        3
+    );
+    assert_eq!(s.scalar("SELECT count(*) FROM mf_showcase_consents").await, 3);
+}
+
 // ---------------------------------------------------------------- print profiles (MF-43)
 
 /// A project 3MF written by `application`, with these settings files in place of the fixture's.
