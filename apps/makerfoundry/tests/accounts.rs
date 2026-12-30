@@ -7048,6 +7048,55 @@ async fn thirty_files_across_several_models_group_by_name() {
     );
 }
 
+/// Issue #230: two drafts requests for one import at once (a double-click) never make a model
+/// twice: while one is making drafts, the other is turned away; afterwards the lock is let go.
+#[tokio::test]
+async fn two_drafts_requests_at_once_make_each_model_once() {
+    let Some(s) = site_3d(Vec::new(), true).await else {
+        return;
+    };
+    let cookie = s.join("maker%40example.com").await;
+    let files = [("planter.stl", stl_cube(10.0)), ("vase.stl", stl_cube(8.0))];
+    let r = import_files(&s, &cookie, &files).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let iid = import_id(r.location());
+    // another drafts request for this import is part-way through (it holds the lock)
+    let mut other = s.pool.begin().await.unwrap();
+    let held: bool = sqlx::query_scalar(makerfoundry::model3d::import::DRAFTS_LOCK)
+        .bind(makerfoundry::model3d::import::drafts_lock_key(iid))
+        .fetch_one(&mut *other)
+        .await
+        .unwrap();
+    assert!(held);
+    let r = s.post(&format!("/3d/import/{iid}/drafts"), "", Some(&cookie)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("already being made"), "{}", r.body);
+    assert_eq!(
+        s.scalar(&format!("SELECT count(*) FROM mf_designs WHERE import_id = {iid}"))
+            .await,
+        0,
+        "the second request makes nothing"
+    );
+    other.rollback().await.unwrap();
+    // once the other is done, the drafts are made, once each
+    let r = s.post(&format!("/3d/import/{iid}/drafts"), "", Some(&cookie)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let r = s.post(&format!("/3d/import/{iid}/drafts"), "", Some(&cookie)).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    assert_eq!(
+        s.scalar(&format!("SELECT count(*) FROM mf_designs WHERE import_id = {iid}"))
+            .await,
+        2
+    );
+    let mut after = s.pool.begin().await.unwrap();
+    let free: bool = sqlx::query_scalar(makerfoundry::model3d::import::DRAFTS_LOCK)
+        .bind(makerfoundry::model3d::import::drafts_lock_key(iid))
+        .fetch_one(&mut *after)
+        .await
+        .unwrap();
+    assert!(free, "the lock is let go when drafts are done");
+}
+
 #[tokio::test]
 async fn a_zip_with_nested_folders_groups_by_folder() {
     let Some(s) = site_3d(Vec::new(), true).await else {
