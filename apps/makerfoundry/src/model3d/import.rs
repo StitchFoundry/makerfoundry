@@ -822,13 +822,74 @@ pub async fn drafts(State(state): State<AppState>, headers: HeaderMap, Path(id):
     let Some(storage) = state.storage.as_ref() else {
         return not_found();
     };
+    // one drafts run at a time per import (issue #230): two at once (a double-click) would each
+    // read the same waiting files and make every model twice
+    let mut lock = match pool.begin().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            eprintln!("import: drafts lock for {id}: {e}");
+            return busy(
+                &state,
+                &pool,
+                id,
+                "Your models couldn't be made just now. Please try again.",
+            )
+            .await;
+        }
+    };
+    let locked: Result<bool, _> = sqlx::query_scalar(DRAFTS_LOCK)
+        .bind(drafts_lock_key(id))
+        .fetch_one(&mut *lock)
+        .await;
+    let response = match locked {
+        Ok(true) => drafts_locked(&state, storage, &pool, user.account_id, id).await,
+        Ok(false) => {
+            busy(
+                &state,
+                &pool,
+                id,
+                "Your models are already being made (the button was pressed twice, or in another tab). Please wait a moment and reload this page.",
+            )
+            .await
+        }
+        Err(e) => {
+            eprintln!("import: drafts lock for {id}: {e}");
+            busy(&state, &pool, id, "Your models couldn't be made just now. Please try again.").await
+        }
+    };
+    // (rolled back now, not when the connection is next used, so the lock is let go at once)
+    if let Err(e) = lock.rollback().await {
+        eprintln!("import: drafts lock for {id}: {e}");
+    }
+    response
+}
+
+/// Takes the drafts lock for the import named by `drafts_lock_key` (bound as `$1`) → whether it
+/// was free. Advisory locks are database-wide, so the key carries the schema too: one database's
+/// schemas (each test has its own, numbering its imports from 1) never share one.
+pub const DRAFTS_LOCK: &str = "SELECT pg_try_advisory_xact_lock(hashtextextended(current_schema() || ' ' || $1, 0))";
+
+/// The advisory lock's name for making drafts from import `import` (`drafts`).
+pub fn drafts_lock_key(import: i64) -> String {
+    format!("mf import drafts {import}")
+}
+
+async fn busy(state: &AppState, pool: &PgPool, id: i64, note: &str) -> Response {
+    private(
+        "Your import · MakerFoundry",
+        &review_html(state, pool, id, note).await,
+        true,
+    )
+}
+
+async fn drafts_locked(state: &AppState, storage: &Storage, pool: &PgPool, account: i64, id: i64) -> Response {
     let started = std::time::Instant::now();
     let names: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT group_name FROM mf_import_files
          WHERE import_id = $1 AND design_id IS NULL AND problem IS NULL AND group_name <> '' ORDER BY group_name",
     )
     .bind(id)
-    .fetch_all(&pool)
+    .fetch_all(pool)
     .await
     .unwrap_or_default();
     let mut note = String::new();
@@ -837,7 +898,7 @@ pub async fn drafts(State(state): State<AppState>, headers: HeaderMap, Path(id):
             note = "Some models are still waiting: press the button again to carry on.".into();
             break;
         }
-        match make_draft(&state, storage, &pool, user.account_id, id, &name).await {
+        match make_draft(state, storage, pool, account, id, &name).await {
             Ok(()) => {}
             Err(Refused::TooMany(why)) => {
                 note = why;
@@ -851,7 +912,7 @@ pub async fn drafts(State(state): State<AppState>, headers: HeaderMap, Path(id):
                 .bind(id)
                 .bind(&name)
                 .bind(&why)
-                .execute(&pool)
+                .execute(pool)
                 .await;
             }
         }
@@ -859,11 +920,7 @@ pub async fn drafts(State(state): State<AppState>, headers: HeaderMap, Path(id):
     if note.is_empty() {
         Redirect::to(&format!("/3d/import/{id}")).into_response()
     } else {
-        private(
-            "Your import · MakerFoundry",
-            &review_html(&state, &pool, id, &note).await,
-            true,
-        )
+        busy(state, pool, id, &note).await
     }
 }
 
