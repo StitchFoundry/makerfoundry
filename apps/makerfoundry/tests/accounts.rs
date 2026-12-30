@@ -2419,6 +2419,48 @@ async fn sales_tax_is_charged_kept_by_makerfoundry_and_refunded() {
     s.stripe_event(WEBHOOK_SECRET, "evt_wrong", "checkout.session.completed", wrong)
         .await;
     assert_eq!(s.scalar("SELECT count(*) FROM mf_ledger").await, 0);
+    // nor does a signed session that isn't paid, isn't this order's, or whose amounts are wrong
+    for (name, changes) in [
+        ("unpaid", json!({"payment_status": "unpaid"})),
+        ("nothing to pay", json!({"payment_status": "no_payment_required"})),
+        ("another session", json!({"id": "cs_test_other"})),
+        ("another currency", json!({"currency": "eur"})),
+        ("no total", json!({"amount_total": null})),
+        ("another price", json!({"amount_subtotal": 400, "amount_total": 435})),
+        (
+            "more tax than price",
+            json!({"total_details": {"amount_tax": 501}, "amount_total": 1001}),
+        ),
+        (
+            "negative tax",
+            json!({"total_details": {"amount_tax": -35}, "amount_total": 465}),
+        ),
+        (
+            "overflow",
+            json!({"amount_subtotal": i64::MAX, "amount_total": i64::MAX}),
+        ),
+    ] {
+        let mut bad = paid.clone();
+        for (key, value) in changes.as_object().unwrap() {
+            bad[key.as_str()] = value.clone();
+        }
+        let r = s
+            .stripe_event(
+                WEBHOOK_SECRET,
+                &format!("evt_{name}"),
+                "checkout.session.completed",
+                bad,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{name}");
+        assert_eq!(s.scalar("SELECT count(*) FROM mf_ledger").await, 0, "{name}");
+        assert_eq!(
+            s.scalar("SELECT count(*) FROM mf_orders WHERE status = 'pending'")
+                .await,
+            1,
+            "{name}"
+        );
+    }
     // paid: the tax is MakerFoundry's, and taken back from the seller's transfer at once
     let r = s
         .stripe_event(WEBHOOK_SECRET, "evt_1", "checkout.session.completed", paid.clone())
