@@ -1452,4 +1452,83 @@ mod tests {
         assert_eq!(clean_name(".hidden.stl"), "hidden.stl");
         assert_eq!(clean_name(&"x".repeat(300)).len(), 200);
     }
+
+    const STEP: &[u8] = b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n";
+
+    fn cube_stl(side: f32) -> Vec<u8> {
+        use crate::model3d::stl::tests::{binary, cube};
+        binary(b"", &cube(side))
+    }
+
+    fn assert_no_preview(p: &Prepared) {
+        assert_eq!((p.triangles, p.size_mm), (None, None));
+        assert!(p.hero.is_none() && p.views.is_empty() && p.viewer.is_none());
+    }
+
+    #[test]
+    fn a_mesh_is_measured_and_drawn_and_a_text_file_is_not() {
+        let stl = cube_stl(10.0);
+        let p = prepare("cube.stl".into(), &stl, None).unwrap();
+        assert_eq!((p.format, p.role), ("stl", Role::Mesh));
+        assert_eq!((p.triangles, p.size_mm), (Some(12), Some([10.0; 3])));
+        assert!(p.hero.is_some() && p.viewer.is_some());
+        assert_eq!(p.views.len(), 3);
+        assert_eq!(p.bytes, stl);
+
+        // a preview is only for STEP: one sent beside another file changes nothing
+        let p = prepare("notes.txt".into(), b"print it flat", Some(cube_stl(10.0))).unwrap();
+        assert_no_preview(&p);
+    }
+
+    #[test]
+    fn a_bad_model_file_is_refused() {
+        let html: &[u8] = b"<!doctype html><script>alert(1)</script>";
+        for (name, bytes) in [
+            ("empty.stl", &b""[..]),
+            ("page.stl", html),
+            ("page.step", html),
+            ("empty.obj", b""),
+            ("empty.3mf", b""),
+            ("cube.exe", b"MZ"),
+        ] {
+            assert!(prepare(name.into(), bytes, None).is_err(), "{name}");
+        }
+        // a good preview doesn't make a broken STEP file acceptable
+        assert!(prepare("part.step".into(), html, Some(cube_stl(10.0))).is_err());
+    }
+
+    #[test]
+    fn a_step_file_is_kept_whether_or_not_its_preview_reads() {
+        let p = prepare("part.step".into(), STEP, Some(cube_stl(10.0))).unwrap();
+        assert_eq!((p.format, p.role), ("step", Role::Source));
+        assert_eq!(p.triangles, Some(12));
+        assert!(p.viewer.is_some());
+        assert_eq!(p.views.len(), 3);
+        assert_eq!(p.bytes, STEP, "the STEP file is kept, not the preview");
+
+        // no converter, junk from it, an empty answer, or a model too big for any printer
+        for preview in [
+            None,
+            Some(b"not an stl".to_vec()),
+            Some(Vec::new()),
+            Some(cube_stl(6000.0)),
+        ] {
+            let p = prepare("part.step".into(), STEP, preview).unwrap();
+            assert_no_preview(&p);
+            assert_eq!(p.bytes, STEP);
+        }
+    }
+
+    #[test]
+    fn a_model_holds_its_limit_in_bytes_and_no_more() {
+        let max = i64::try_from(MAX_MODEL_BYTES).unwrap();
+        assert!(fits(0, 0));
+        assert!(fits(0, MAX_MODEL_BYTES));
+        assert!(!fits(0, MAX_MODEL_BYTES + 1));
+        assert!(fits(max - 1, 1));
+        assert!(!fits(max, 1));
+        assert!(!fits(max + 1, 0), "already over");
+        assert!(!fits(1, usize::MAX), "no overflow");
+        assert!(!fits(i64::MAX, 0));
+    }
 }
