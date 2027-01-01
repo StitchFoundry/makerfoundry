@@ -270,6 +270,8 @@ Progress (test-first, from `docs/3d-hub-test-plan.md`):
   settings couldn't be read still shows and downloads. Makers add files to a model (another
   profile, a STEP source) and remove them (`/3d/<id>/files`), never the last printable file nor
   any file of a model people have bought; the model's ZIP is made again after any change.
+- **Open in OrcaSlicer** (#101), slice 1: the `orcaslicer://open?file=` link builder
+  (`model3d/slicer_link.rs`). No route or button uses it yet.
 - **MF-47 remixes, built 2026-10-30** (#15): a model names the models it was made from
   (`mf_remixes`, migration 0027), by address or number: published 3D models, or the maker's own.
   The licence rules of § 6 (`model3d/remix.rs`, tested over all 441 pairs of 3D licences) are
