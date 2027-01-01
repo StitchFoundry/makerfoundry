@@ -727,6 +727,10 @@ async fn home(State(state): State<AppState>, headers: HeaderMap) -> Html<String>
   <details><summary>Who is MakerFoundry for?</summary><p>Makers who stitch, cut or print, and want designs made by other makers. Makers who design can share or sell their own here.</p></details>
   <details><summary>Does it cost anything to browse?</summary><p>No. Free designs download free; paid designs show their price before you buy.</p></details>
   <details><summary>Whose designs are they?</summary><p>The makers'. Designs stay theirs, under the licence they choose for each listing.</p></details>
+</section>
+<section class="design apps">
+  <h2>All Foundry apps</h2>
+  <p>MakerFoundry is part of the StitchFoundry family. <a href="https://stitchfoundry.app/apps/">See all Foundry apps</a>.</p>
 </section>"#
         ),
         signed_in,
