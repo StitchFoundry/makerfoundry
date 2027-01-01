@@ -3178,6 +3178,78 @@ async fn a_pending_dashboard_refund_is_checked_again_until_it_succeeds() {
 }
 
 #[tokio::test]
+async fn odd_but_signed_stripe_events_never_move_more_than_was_paid() {
+    let Some((s, st, _seller, id)) = selling_site(vec![1001]).await else {
+        return;
+    };
+    let (buyer, order) = paid_sale(&s, &st, id).await;
+    let events = s.scalar("SELECT count(*) FROM mf_stripe_events").await;
+    let sale = s.scalar("SELECT sum(cents)::bigint FROM mf_ledger").await;
+    assert_eq!(sale, 500);
+
+    // a signed body that isn't JSON
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let sig = makerfoundry::stripe::signature(WEBHOOK_SECRET, now, b"{not json");
+    let r = s
+        .send(
+            Request::post("/stripe/webhook")
+                .header(header::HOST, HOST)
+                .header("stripe-signature", format!("t={now},v1={sig}"))
+                .body(Body::from("{not json"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // an event with no id, or one too long to keep, is answered and left alone
+    for event in [String::new(), "e".repeat(256)] {
+        let r = s
+            .stripe_event(WEBHOOK_SECRET, &event, "charge.refunded", refunded_charge(500))
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    assert_eq!(s.scalar("SELECT count(*) FROM mf_stripe_events").await, events);
+    assert_eq!(s.order_status(&order).await, "paid");
+
+    // a refund of someone else's payment, and amounts that are no amount
+    let mut other = refunded_charge(500);
+    other["payment_intent"] = json!("pi_someone_else");
+    s.stripe_event(WEBHOOK_SECRET, "evt_odd_other", "charge.refunded", other)
+        .await;
+    for (n, amount) in [json!(-200), json!(0), json!("200"), json!(null)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut charge = refunded_charge(0);
+        charge["amount_refunded"] = amount;
+        let r = s
+            .stripe_event(WEBHOOK_SECRET, &format!("evt_odd_{n}"), "charge.refunded", charge)
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    assert_eq!(s.order_status(&order).await, "paid");
+    assert!(s.downloads(id, &buyer).await);
+    assert_eq!(s.scalar("SELECT sum(cents)::bigint FROM mf_ledger").await, sale);
+
+    // a partial refund claiming far more than was paid takes the price back once, no more
+    for event in ["evt_odd_huge", "evt_odd_huge_again"] {
+        let mut charge = refunded_charge(0);
+        charge["amount_refunded"] = json!(i64::MAX);
+        let r = s.stripe_event(WEBHOOK_SECRET, event, "charge.refunded", charge).await;
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    assert_eq!(s.scalar("SELECT max(refunded_cents)::bigint FROM mf_orders").await, 500);
+    assert_eq!(
+        s.scalar("SELECT sum(cents)::bigint FROM mf_ledger WHERE reason = 'partial_refund'")
+            .await,
+        -500
+    );
+}
+
+#[tokio::test]
 async fn an_older_account_update_never_overwrites_a_newer_one() {
     let Some((s, _st, seller, _id)) = selling_site(vec![1001]).await else {
         return;
