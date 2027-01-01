@@ -5675,6 +5675,47 @@ async fn proof_link(s: &Site, cookie: &str, id: i64) -> String {
     rest[..rest.find('"').unwrap()].to_string()
 }
 
+/// Issue #243: a shop at 498 proofs sending three at once keeps 500, and the one turned away
+/// leaves no file behind.
+#[tokio::test]
+async fn proofs_sent_at_once_stop_at_the_cap() {
+    let Some(s) = site_with_proofs(Vec::new(), true).await else {
+        return;
+    };
+    let shop = s.sign_up("rosa%40example.com").await;
+    let account = s.scalar("SELECT max(account_id) FROM mf_accounts").await;
+    sqlx::query(
+        "INSERT INTO mf_proofs (account_id, title, shop_name) SELECT $1, 'Old', 'Rosa' FROM generate_series(1, $2)",
+    )
+    .bind(account)
+    .bind(i32::try_from(makerfoundry::proofs::MAX_PROOFS - 2).unwrap())
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    let stored = s.stored.lock().unwrap().len();
+    let sends = (0..3).map(|n| {
+        s.send(form_parts(
+            "/proofs/new",
+            &[("title", &format!("Logo {n}")), ("shop_name", "Rosa's Stitch Co.")],
+            &[("file", "logo.pes", sample(sf_formats::Format::Pes))],
+            &shop,
+        ))
+    });
+    let answers = join_all(sends).await;
+    assert_eq!(
+        s.scalar("SELECT count(*) FROM mf_proofs").await,
+        makerfoundry::proofs::MAX_PROOFS
+    );
+    let turned_away = answers
+        .iter()
+        .filter(|r| r.body.contains("A shop can keep up to"))
+        .count();
+    assert_eq!(turned_away, 1, "the third is told why");
+    // only the two kept proofs' design files are in storage: the refused one's was deleted
+    assert_eq!(s.scalar("SELECT count(*) FROM mf_proof_versions").await, 2);
+    assert_eq!(s.stored.lock().unwrap().len(), stored + 2, "no file left behind");
+}
+
 #[tokio::test]
 async fn a_customer_asks_for_changes_then_approves_version_2() {
     let Some(s) = site_with_proofs(Vec::new(), true).await else {

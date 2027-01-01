@@ -38,6 +38,12 @@ use crate::{limits, photos};
 pub const MAX_PROOFS: i64 = 500;
 /// The most versions one proof may have.
 pub const MAX_VERSIONS: i32 = 30;
+
+/// What a shop at `MAX_PROOFS` is told.
+fn at_cap() -> String {
+    format!("A shop can keep up to {MAX_PROOFS} proofs. Delete some you're done with to send more.")
+}
+
 /// The longest title, and the longest name (a shop's, a customer's), in characters.
 const MAX_TITLE: usize = 120;
 const MAX_NAME: usize = 100;
@@ -704,9 +710,7 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, multipart
         .await
         .unwrap_or(0);
     if kept >= MAX_PROOFS {
-        return again(&format!(
-            "A shop can keep up to {MAX_PROOFS} proofs. Delete some you're done with to send more."
-        ));
+        return again(&at_cap());
     }
     if !state.limits.allow(limits::PROOF_UPLOAD, &user.account_id.to_string()) {
         return again("You've sent a lot of proofs today. Please try again tomorrow.");
@@ -725,6 +729,20 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, multipart
     };
     let made = async {
         let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+        // counted again under a per-shop lock, so proofs sent at once can't pass the cap (#243)
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("mf-proofs-{}", user.account_id))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM mf_proofs WHERE account_id = $1")
+            .bind(user.account_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        if kept >= MAX_PROOFS {
+            return Ok(None);
+        }
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO mf_proofs (account_id, title, shop_name, customer, message) VALUES ($1, $2, $3, $4, $5) RETURNING id",
         )
@@ -738,11 +756,15 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap, multipart
         .map_err(|e| e.to_string())?;
         insert_version(&mut tx, id, 1, &file_name, &read, &stored, "").await?;
         tx.commit().await.map_err(|e| e.to_string())?;
-        Ok::<_, String>(id)
+        Ok::<_, String>(Some(id))
     }
     .await;
     match made {
-        Ok(id) => Redirect::to(&format!("/proofs/{id}")).into_response(),
+        Ok(Some(id)) => Redirect::to(&format!("/proofs/{id}")).into_response(),
+        Ok(None) => {
+            delete_files(Some(storage), &stored.keys).await;
+            again(&at_cap())
+        }
         Err(e) => {
             eprintln!("proofs: new: {e}");
             delete_files(Some(storage), &stored.keys).await;
