@@ -1157,7 +1157,7 @@ pub async fn shop_reply(
         )
         .await;
     }
-    if let Err(e) = add_reply(&pool, id, true, "", &body, "comment").await {
+    if let Err(e) = add_reply(&pool, id, true, "", &body, "comment", None).await {
         eprintln!("proofs: reply on {id}: {e}");
         return manage_page(
             &state,
@@ -1173,7 +1173,10 @@ pub async fn shop_reply(
     Redirect::to(&format!("/proofs/{id}")).into_response()
 }
 
-/// A reply on the latest version of proof `id` (a decision also changes the proof's state).
+/// A reply on the latest version of proof `id` (a decision also changes the proof's state) →
+/// whether it was kept. With `seen` (a customer's answer: the version their page showed) it is
+/// kept only if that is still the latest: the proof's row is held, as sending a version holds it,
+/// so an approval never counts for a version that landed meanwhile.
 async fn add_reply(
     pool: &PgPool,
     id: i64,
@@ -1181,12 +1184,25 @@ async fn add_reply(
     name: &str,
     body: &str,
     decision: &str,
-) -> Result<(), sqlx::Error> {
+    seen: Option<i32>,
+) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // (the row locked first, then the versions read by a statement of their own: one statement
+    // that waited for the lock would still count them as they were before it waited)
+    let held: Option<i64> = sqlx::query_scalar("SELECT id FROM mf_proofs WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if held.is_none() {
+        return Ok(false);
+    }
     let latest: i32 = sqlx::query_scalar("SELECT coalesce(max(number), 0) FROM mf_proof_versions WHERE proof_id = $1")
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
+    if seen.is_some_and(|v| v != latest) {
+        return Ok(false);
+    }
     sqlx::query(
         "INSERT INTO mf_proof_replies (proof_id, version, by_shop, name, body, decision) VALUES ($1, $2, $3, $4, $5, $6)",
     )
@@ -1210,7 +1226,8 @@ async fn add_reply(
     .bind(status)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub async fn delete(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<i64>) -> Response {
@@ -1476,17 +1493,22 @@ pub async fn customer_reply(
     let signed_in = viewer.is_some();
     let problem = check_answer(&state, &pool, &headers, id, &f).await;
     let why = match problem {
-        Ok((name, body, decision)) => match add_reply(&pool, id, false, &name, &body, decision).await {
-            Ok(()) => return Redirect::to(&format!("/p/{id}/{token}")).into_response(),
-            Err(e) => {
-                eprintln!("proofs: answer on {id}: {e}");
-                "Your answer couldn't be sent just now. Please try again."
+        Ok((name, body, decision)) => {
+            match add_reply(&pool, id, false, &name, &body, decision, Some(f.version)).await {
+                Ok(true) => return Redirect::to(&format!("/p/{id}/{token}")).into_response(),
+                Ok(false) => NEWER,
+                Err(e) => {
+                    eprintln!("proofs: answer on {id}: {e}");
+                    "Your answer couldn't be sent just now. Please try again."
+                }
             }
-        },
+        }
         Err(why) => why,
     };
     customer_view(&pool, &p, id, &token, None, why, signed_in).await
 }
+
+const NEWER: &str = "The shop has sent a newer version since: have a look at it first.";
 
 /// A customer's answer checked → their name, comments and decision; or why it won't do.
 async fn check_answer(
@@ -1514,7 +1536,7 @@ async fn check_answer(
         .await
         .unwrap_or(0);
     if f.version != latest {
-        return Err("The shop has sent a newer version since: have a look at it first.");
+        return Err(NEWER);
     }
     if !state.limits.allow(limits::PROOF_REPLY, &limits::client(headers)) {
         return Err("That's a lot of answers from here lately. Please wait a while and try again.");

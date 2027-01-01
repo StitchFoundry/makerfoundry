@@ -5838,6 +5838,75 @@ async fn a_customer_asks_for_changes_then_approves_version_2() {
     assert_eq!(s.get(&link, None).await.status, StatusCode::NOT_FOUND);
 }
 
+/// A customer's approval sent as the shop's next version lands is refused: it never counts for
+/// the version they haven't seen (nightly sweep finding).
+#[tokio::test]
+async fn an_approval_sent_as_a_new_version_lands_is_refused() {
+    let Some(s) = site_with_proofs(Vec::new(), true).await else {
+        return;
+    };
+    let shop = s.sign_up("rosa%40example.com").await;
+    let id = send_proof(&s, &shop, "Café Luna logo").await;
+    let link = proof_link(&s, &shop, id).await;
+    // the shop's version 2 half made: the proof's row held, as sending a version holds it
+    let mut hold = s.pool.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM mf_proofs WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO mf_proof_versions (proof_id, number, kind, file_name, file_key, file_bytes, format, facts, preview_svg, width_mm, height_mm, note)
+         SELECT proof_id, 2, kind, file_name, file_key, file_bytes, format, facts, preview_svg, width_mm, height_mm, 'Bigger moon'
+         FROM mf_proof_versions WHERE proof_id = $1",
+    )
+    .bind(id)
+    .execute(&mut *hold)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE mf_proofs SET status = 'sent' WHERE id = $1")
+        .bind(id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let release = async {
+        let mut waited = 0;
+        while s
+            .scalar(&format!(
+                "SELECT count(*) FROM pg_stat_activity WHERE {holder} = ANY(pg_blocking_pids(pid))"
+            ))
+            .await
+            < 1
+        {
+            assert!(waited < 200, "the answer never reached the proof's row");
+            waited += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        hold.commit().await.unwrap();
+    };
+    let (r, ()) = tokio::join!(
+        s.post(&link, "version=1&decision=approved&name=Ana+Ruiz&body=", None),
+        release
+    );
+    assert!(r.body.contains("newer version"), "{:?} {}", r.status, r.body);
+    assert_eq!(
+        s.scalar("SELECT count(*) FROM mf_proof_replies WHERE decision = 'approved'")
+            .await,
+        0
+    );
+    assert_eq!(
+        s.scalar(&format!(
+            "SELECT count(*) FROM mf_proofs WHERE id = {id} AND status = 'sent'"
+        ))
+        .await,
+        1
+    );
+}
+
 #[tokio::test]
 async fn a_proof_link_can_be_changed_and_turned_off_and_is_the_shops_alone() {
     let Some(s) = site_with_proofs(Vec::new(), true).await else {
