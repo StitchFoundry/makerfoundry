@@ -2196,6 +2196,68 @@ async fn selling_setup(s: Site, st: StripeShared) -> Option<(Site, StripeShared,
     Some((s, st, seller, id))
 }
 
+/// Stripe doesn't send events in order (https://docs.stripe.com/webhooks#event-ordering): a
+/// refund or a dispute that arrives before the payment's confirmation is kept, and applied once
+/// the order is paid, instead of being dropped.
+#[tokio::test]
+async fn a_refund_or_dispute_heard_before_the_payment_is_applied_once_it_is_paid() {
+    let Some((s, st, _seller, id)) = selling_site(vec![1002]).await else {
+        return;
+    };
+    let buyer = s.sign_up("bea%40example.com").await;
+    let other = s.sign_up("bo%40example.com").await;
+    // a refund first, then the payment
+    s.post(&format!("/d/{id}/buy"), "", Some(&buyer)).await;
+    let form = st.lock().unwrap().sessions["cs_test_1"].0.clone();
+    let charge = json!({"id": "ch_1", "object": "charge", "payment_intent": "pi_cs_test_1",
+        "refunded": true, "amount_refunded": 500});
+    let r = s
+        .stripe_event(WEBHOOK_SECRET, "evt_early_rf", "charge.refunded", charge)
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let paid = session_json("cs_test_1", &form, true);
+    s.stripe_event(WEBHOOK_SECRET, "evt_late_pay", "checkout.session.completed", paid)
+        .await;
+    let status: String = sqlx::query_scalar("SELECT status FROM mf_orders WHERE stripe_session = 'cs_test_1'")
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "refunded");
+    assert_eq!(
+        s.scalar("SELECT sum(cents)::bigint FROM mf_ledger WHERE kind = 'seller' AND reason = 'refund'")
+            .await,
+        -500
+    );
+    assert!(
+        !s.get(&format!("/d/{id}/download"), Some(&buyer))
+            .await
+            .location()
+            .contains("/files/")
+    );
+    // a dispute first, then the payment
+    s.post(&format!("/d/{id}/buy"), "", Some(&other)).await;
+    let form = st.lock().unwrap().sessions["cs_test_2"].0.clone();
+    let r = s
+        .stripe_event(
+            WEBHOOK_SECRET,
+            "evt_early_dp",
+            "charge.dispute.created",
+            dispute_json("dp_early", "pi_cs_test_2", 500, "needs_response"),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let paid = session_json("cs_test_2", &form, true);
+    s.stripe_event(WEBHOOK_SECRET, "evt_late_pay2", "checkout.session.completed", paid)
+        .await;
+    let (status, dispute): (String, Option<String>) =
+        sqlx::query_as("SELECT status, dispute_id FROM mf_orders WHERE stripe_session = 'cs_test_2'")
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), dispute.as_deref()), ("disputed", Some("dp_early")));
+    // nothing is kept once applied
+    assert_eq!(s.scalar("SELECT count(*) FROM mf_stripe_held").await, 0);
+}
 #[tokio::test]
 async fn a_design_is_sold_paid_for_delivered_and_refunded() {
     let Some((s, st, seller, id)) = selling_site(vec![1002]).await else {
