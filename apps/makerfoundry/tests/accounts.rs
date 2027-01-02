@@ -3133,6 +3133,114 @@ async fn refunds_made_in_the_stripe_dashboard_take_back_from_the_seller_once() {
     assert_eq!(s.scalar("SELECT sum(cents)::bigint FROM mf_ledger").await, 0);
 }
 
+/// An admin's full refund of a sale that already has `so_far` cents refunded in the Dashboard:
+/// only what is left comes back from the seller, and only the rest of the 10% goes back.
+#[tokio::test]
+async fn an_admin_refund_after_a_partial_dashboard_refund_takes_back_only_the_rest() {
+    let Some((s, st, _seller, id)) = selling_site(vec![1001]).await else {
+        return;
+    };
+    let admin = s.sign_up("ada%40example.com").await;
+    let (buyer, order) = paid_sale(&s, &st, id).await;
+    st.lock()
+        .unwrap()
+        .listed_refunds
+        .push(json!({"id": "re_part_1", "object": "refund", "amount": 200,
+        "charge": "ch_pi_cs_test_1", "status": "succeeded", "transfer_reversal": null, "metadata": {}}));
+    s.stripe_event(WEBHOOK_SECRET, "evt_part", "charge.refunded", refunded_charge(200))
+        .await;
+    assert_eq!(s.order_status(&order).await, "paid");
+
+    let r = s.post(&format!("/admin/orders/{order}/refund"), "", Some(&admin)).await;
+    assert!(r.body.contains("refunded"), "{}", r.body);
+    assert_eq!(s.order_status(&order).await, "refunded");
+    assert!(!s.downloads(id, &buyer).await);
+    // Stripe's own event for the whole charge arriving afterwards changes nothing
+    s.stripe_event(WEBHOOK_SECRET, "evt_all", "charge.refunded", refunded_charge(500))
+        .await;
+    {
+        let f = st.lock().unwrap();
+        // one refund of what is left (Stripe reverses the transfer), and our one reversal of the $2
+        assert_eq!(f.refunds.len(), 1);
+        assert!(!f.refunds[0].contains_key("amount"));
+        assert_eq!(f.refunds[0]["reverse_transfer"], "true");
+        assert_eq!(f.reversals.len(), 1);
+        let back: Vec<&str> = f.fee_refunds.iter().map(|(_, r)| r["amount"].as_str()).collect();
+        assert_eq!(back, ["20", "30"]);
+    }
+    assert_eq!(
+        s.scalar("SELECT sum(cents)::bigint FROM mf_ledger WHERE kind = 'seller' AND reason = 'refund'")
+            .await,
+        -300
+    );
+    assert_eq!(
+        s.scalar("SELECT sum(cents)::bigint FROM mf_ledger WHERE kind = 'seller'")
+            .await,
+        -45
+    );
+    assert_eq!(s.scalar("SELECT sum(cents)::bigint FROM mf_ledger").await, 0);
+}
+
+/// The same on a taxed sale, where MakerFoundry takes the remaining price back itself: $2 of the
+/// $5.35 paid is $1.86 of price and 14¢ of tax, so $3.14 and 21¢ are left.
+#[tokio::test]
+async fn an_admin_refund_after_a_partial_refund_of_a_taxed_sale_takes_back_only_the_rest() {
+    let Some((s, st, _seller, id, _stripe)) = taxed_selling_site(vec![1001]).await else {
+        return;
+    };
+    let admin = s.sign_up("ada%40example.com").await;
+    let (_buyer, order) = paid_sale(&s, &st, id).await;
+    let charge = |so_far: i64| {
+        json!({"id": "ch_pi_cs_test_1", "object": "charge", "payment_intent": "pi_cs_test_1", "amount": 535,
+            "amount_refunded": so_far, "refunded": so_far >= 535})
+    };
+    st.lock()
+        .unwrap()
+        .listed_refunds
+        .push(json!({"id": "re_part_1", "object": "refund", "amount": 200,
+        "charge": "ch_pi_cs_test_1", "status": "succeeded", "transfer_reversal": null, "metadata": {}}));
+    s.stripe_event(WEBHOOK_SECRET, "evt_part", "charge.refunded", charge(200))
+        .await;
+    assert_eq!(s.order_status(&order).await, "paid");
+
+    let r = s.post(&format!("/admin/orders/{order}/refund"), "", Some(&admin)).await;
+    assert!(r.body.contains("refunded"), "{}", r.body);
+    assert_eq!(s.order_status(&order).await, "refunded");
+    s.stripe_event(WEBHOOK_SECRET, "evt_all", "charge.refunded", charge(535))
+        .await;
+    {
+        let f = st.lock().unwrap();
+        let took: Vec<(&str, &str)> = f
+            .reversals
+            .iter()
+            .map(|(_, r)| (r["metadata[reason]"].as_str(), r["amount"].as_str()))
+            .collect();
+        assert_eq!(
+            took,
+            [("sales_tax", "35"), ("refund_re_part_1", "186"), ("refund", "314")]
+        );
+        assert_eq!(f.refunds.len(), 1);
+        assert_eq!(f.refunds[0]["reverse_transfer"], "false");
+        let back: i64 = f
+            .fee_refunds
+            .iter()
+            .map(|(_, r)| r["amount"].parse::<i64>().unwrap())
+            .sum();
+        assert_eq!(back, 50);
+    }
+    assert_eq!(
+        s.scalar("SELECT sum(cents)::bigint FROM mf_ledger WHERE kind = 'tax'")
+            .await,
+        0
+    );
+    assert_eq!(
+        s.scalar("SELECT sum(cents)::bigint FROM mf_ledger WHERE kind = 'seller'")
+            .await,
+        -45
+    );
+    assert_eq!(s.scalar("SELECT sum(cents)::bigint FROM mf_ledger").await, 0);
+}
+
 #[tokio::test]
 async fn a_pending_dashboard_refund_is_checked_again_until_it_succeeds() {
     let Some((s, st, _seller, id, state, _sent)) = disputes_site().await else {
